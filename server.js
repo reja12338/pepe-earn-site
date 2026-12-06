@@ -363,12 +363,18 @@ app.get('/api/user', auth, async (req, res) => {
   const nowMs = Date.now();
   const claimedSet = new Set(Array.isArray(u.claimedUserAds) ? u.claimedUserAds.map(String) : []);
 
-  const [adminAdsRaw, ptcAdsRaw, myAds, tasks, latestCoupon] = await Promise.all([
+  const [adminAdsRaw, ptcAdsRaw, myAds, tasks, latestCoupon, userDeposits] = await Promise.all([
     Ad.find({ status: 'active', source: { $ne: 'user' } }).sort({ createdAt: -1 }),
     Ad.find({ status: 'active', source: 'user' }).sort({ createdAt: -1 }),
     Ad.find({ createdBy: u.username, source: 'user' }).sort({ createdAt: -1 }),
     Task.find().sort({ createdAt: -1 }),
-    Coupon.findOne({ active: true }).sort({ createdAt: -1 })
+    Coupon.findOne({ active: true }).sort({ createdAt: -1 }),
+    Deposit.find({
+      $or: [
+        { userId: u._id },
+        { username: new RegExp('^' + String(u.username || '').trim() + '$', 'i') }
+      ]
+    }).sort({ createdAt: -1 })
   ]);
 
   const adminAds = adminAdsRaw.map(adDoc => {
@@ -384,7 +390,6 @@ app.get('/api/user', auth, async (req, res) => {
     };
   });
 
-  // ইউজার-প্রমোট করা অ্যাড: একবার ক্লেইম করলে ওই ইউজারের লিস্ট থেকে সরে যাবে (কোনো 24h লিমিট নেই)
   const ptcAds = ptcAdsRaw
     .filter(adDoc => !claimedSet.has(String(adDoc._id)))
     .map(adDoc => {
@@ -430,6 +435,7 @@ app.get('/api/user', auth, async (req, res) => {
     ptcAds,
     ads: ptcAds,
     myAds,
+    deposits: userDeposits,
     tasks,
     completedTasks: u.completedTasks,
     history: u.history,
@@ -589,11 +595,11 @@ app.post('/api/deposit/request', auth, async (req, res) => {
       type: 'Deposit',
       detail: `Deposit (${method || 'Wallet'}${parsedUsd ? ` • $${parsedUsd}` : ''}) - ${cleanTx}`,
       amount: numAmount,
-      status: 'Pending Approval'
+      status: 'Pending'
     });
     await req.user.save();
 
-    res.json({ message: 'Deposit request submitted! Balance will be credited after admin approval.' });
+    res.json({ message: 'Deposit request submitted! Status is Pending until admin approves.' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to submit deposit request!' });
   }
@@ -683,6 +689,7 @@ app.patch('/api/ads/:id/toggle', auth, async (req, res) => {
   }
 });
 
+// --- Delete Campaign & Refund Unused Deposit Balance ---
 app.delete('/api/ads/:id', auth, async (req, res) => {
   try {
     const ad = await Ad.findById(req.params.id);
@@ -691,14 +698,42 @@ app.delete('/api/ads/:id', auth, async (req, res) => {
       return res.status(403).json({ error: 'You can only delete your own campaigns!' });
     }
 
+    const rewardPerView = PTC_TIER_REWARDS[Number(ad.durationSec)] || Number(ad.rewardPepe) || 0;
+    const viewsTotal = Math.max(0, Number(ad.viewsTotal) || 0);
+    const viewsCompleted = Math.min(viewsTotal, Math.max(0, Number(ad.viewsCompleted) || 0));
+    const remainingViews = Math.max(0, viewsTotal - viewsCompleted);
+
+    let refundAmount = remainingViews * rewardPerView;
+    const fallbackTotalCost = Number(ad.totalCost) || (viewsTotal * rewardPerView);
+    if (refundAmount <= 0 && viewsCompleted === 0 && fallbackTotalCost > 0) {
+      refundAmount = fallbackTotalCost;
+    }
+
     await Ad.findByIdAndDelete(req.params.id);
-    res.json({ message: 'Campaign deleted!' });
+
+    if (refundAmount > 0) {
+      req.user.depositBalance = Number(req.user.depositBalance || 0) + refundAmount;
+      req.user.history.unshift({
+        type: 'Campaign Refund',
+        detail: `Refund for deleted campaign "${ad.title}" (${remainingViews}/${viewsTotal} views unused)`,
+        amount: refundAmount,
+        status: 'Refunded'
+      });
+      await req.user.save();
+    }
+
+    res.json({
+      message: refundAmount > 0
+        ? `Campaign deleted! ${refundAmount} PEPE unused balance refunded to your Deposit Balance.`
+        : 'Campaign deleted! No unused balance remained.',
+      refundAmount,
+      depositBalance: req.user.depositBalance
+    });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete campaign!' });
   }
 });
 
-// --- Claim Ad: User Promoted Ads = 1 time per user (removed after claim), Admin Ads = Per-Ad 24h Limit ---
 app.post('/api/ads/claim', auth, async (req, res) => {
   try {
     const { adId, adTitle } = req.body;
@@ -1031,13 +1066,35 @@ app.patch('/api/admin/deposits/:id/decision', requireAdminPin, async (req, res) 
       : await User.findOne({ username: new RegExp('^' + String(deposit.username || '').trim() + '$', 'i') });
 
     if (user) {
+      const depAmount = Number(deposit.amount || 0);
       if (decision === 'approved') {
-        user.depositBalance = Number(user.depositBalance || 0) + Number(deposit.amount || 0);
+        user.depositBalance = Number(user.depositBalance || 0) + depAmount;
       }
-      const histItem = deposit.refId ? user.history.find(h => h.refId === deposit.refId) : null;
+
+      let histItem = deposit.refId
+        ? user.history.find(h => h.refId === deposit.refId)
+        : null;
+
+      if (!histItem) {
+        histItem = user.history.find(
+          h => h.type === 'Deposit'
+            && Number(h.amount) === depAmount
+            && String(h.status || '').toLowerCase().includes('pending')
+        );
+      }
+
       if (histItem) {
-        histItem.status = decision === 'approved' ? 'Approved (Credited)' : 'Rejected';
+        histItem.status = decision === 'approved' ? 'Approved' : 'Rejected';
+      } else {
+        user.history.unshift({
+          refId: deposit.refId || '',
+          type: 'Deposit',
+          detail: `Deposit (${deposit.method || 'Wallet'}${deposit.usdAmount ? ` • $${deposit.usdAmount}` : ''}) - ${deposit.txId}`,
+          amount: depAmount,
+          status: decision === 'approved' ? 'Approved' : 'Rejected'
+        });
       }
+
       user.markModified('history');
       await user.save();
     }
