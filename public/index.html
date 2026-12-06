@@ -226,7 +226,7 @@
       <div class="pepe-card p-6 rounded-2xl max-w-2xl mx-auto space-y-4">
         <h3 class="font-bold text-lg text-white">PTC Advertising — Create Ad</h3>
         <p class="text-xs text-slate-400">
-          1 claim per user (no repeat claim by same user) • Paid strictly from Deposit Balance: <span id="advDepositBalance" class="text-blue-400 font-bold">0</span> PEPE
+          1 claim per user • Unused balance is refunded automatically when deleted • Deposit Balance: <span id="advDepositBalance" class="text-blue-400 font-bold">0</span> PEPE
         </p>
 
         <form onsubmit="handleCreateUserAd(event)" class="space-y-4">
@@ -283,7 +283,7 @@
       <!-- My Campaigns -->
       <div class="pepe-card p-6 rounded-2xl max-w-2xl mx-auto space-y-3">
         <h3 class="font-bold text-lg text-white">My Campaigns</h3>
-        <p class="text-xs text-slate-400">Pause, resume, or delete your created ads anytime.</p>
+        <p class="text-xs text-slate-400">Deleting a campaign refunds any unused views balance back to your Deposit Balance.</p>
         <div id="myCampaignsContainer" class="space-y-3">
           <p class="text-slate-500 text-sm text-center py-4">No campaigns created yet.</p>
         </div>
@@ -291,7 +291,7 @@
     </section>
 
     <!-- 5. Deposit Option -->
-    <section id="tab-deposit" class="hidden">
+    <section id="tab-deposit" class="hidden space-y-6">
       <div class="pepe-card p-6 rounded-2xl max-w-lg mx-auto space-y-4">
         <h3 class="font-bold text-lg text-white">Deposit Funds</h3>
         <p class="text-xs text-slate-400">
@@ -333,6 +333,15 @@
           </div>
           <button type="submit" class="w-full pepe-btn py-3 rounded-xl font-bold text-white">Submit Deposit Request</button>
         </form>
+      </div>
+
+      <!-- Deposit Requests History (Pending -> Approved) -->
+      <div class="pepe-card p-6 rounded-2xl max-w-lg mx-auto space-y-3">
+        <h3 class="font-bold text-base text-white">Deposit History</h3>
+        <p class="text-xs text-slate-400">New requests start as Pending and update to Approved once admin approves.</p>
+        <div id="depositHistoryList" class="space-y-2 text-sm">
+          <p class="text-slate-500 text-center py-4">No deposit requests yet.</p>
+        </div>
       </div>
     </section>
 
@@ -497,6 +506,7 @@
       updateDepositMethodUI();
       updateWithdrawPlaceholder();
       renderHistory();
+      renderDepositHistory();
       renderAds();
       renderViewAds();
       renderMyCampaigns();
@@ -663,6 +673,12 @@
         const statusLabel = String(ad.status || 'active').toUpperCase();
         const isPaused = ad.status === 'paused';
         const isCompleted = ad.status === 'completed';
+        const rewardPerView = FIXED_TIME_REWARDS[Number(ad.durationSec)] ?? Number(ad.rewardPepe) ?? 50;
+        const totalViews = Math.max(0, Number(ad.viewsTotal) || 0);
+        const doneViews = Math.min(totalViews, Math.max(0, Number(ad.viewsCompleted) || 0));
+        const unusedViews = Math.max(0, totalViews - doneViews);
+        const estRefund = unusedViews * rewardPerView;
+
         return `
           <div class="bg-slate-900/80 border border-slate-800 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-3">
             <div>
@@ -671,7 +687,8 @@
                 <span class="text-xs px-2 py-0.5 rounded-full font-bold ${isPaused ? 'bg-yellow-500/20 text-yellow-300' : isCompleted ? 'bg-slate-700 text-slate-300' : 'bg-green-500/20 text-green-300'}">${statusLabel}</span>
               </div>
               <h4 class="font-bold text-white mt-1">${ad.title}</h4>
-              <p class="text-xs text-slate-400">Views: ${ad.viewsCompleted || 0}/${ad.viewsTotal || 1} • Timer: ${ad.durationSec}s • Reward: ${ad.rewardPepe} PEPE • 1 Claim/User</p>
+              <p class="text-xs text-slate-400">Views: ${doneViews}/${totalViews} • Timer: ${ad.durationSec}s • Reward: ${rewardPerView} PEPE • 1 Claim/User</p>
+              <p class="text-[11px] text-blue-300 mt-0.5">Unused Refund if Deleted: ${estRefund} PEPE</p>
             </div>
             <div class="flex gap-2">
               ${!isCompleted ? `
@@ -719,6 +736,43 @@
       loadUserData();
     }
 
+    function renderDepositHistory() {
+      const box = document.getElementById('depositHistoryList');
+      const list = Array.isArray(userData?.deposits) ? userData.deposits : [];
+
+      if (!list.length) {
+        box.innerHTML = `<p class="text-slate-500 text-center py-4">No deposit requests yet.</p>`;
+        return;
+      }
+
+      box.innerHTML = list.map(dep => {
+        const st = String(dep.status || 'pending').toLowerCase();
+        const badgeClass = st === 'approved'
+          ? 'bg-green-500/20 text-green-300 border-green-700/60'
+          : st === 'rejected'
+            ? 'bg-red-500/20 text-red-300 border-red-700/60'
+            : 'bg-yellow-500/20 text-yellow-300 border-yellow-700/60';
+        const statusLabel = st.toUpperCase();
+
+        return `
+          <div class="bg-slate-900/80 border border-slate-800 p-3 rounded-xl flex justify-between items-center gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-white text-xs sm:text-sm">${dep.method || 'Wallet'}</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full border font-bold ${badgeClass}">${statusLabel}</span>
+              </div>
+              <p class="text-xs text-slate-400 mt-1 break-all">Proof/ID: ${dep.txId}</p>
+              <p class="text-[11px] text-slate-500">${dep.createdAt ? new Date(dep.createdAt).toLocaleString('en-US') : ''}</p>
+            </div>
+            <div class="text-right whitespace-nowrap">
+              <p class="font-bold text-green-400 text-xs sm:text-sm">+${Number(dep.amount || 0)} PEPE</p>
+              ${Number(dep.usdAmount || 0) > 0 ? `<p class="text-[11px] text-slate-400">$${Number(dep.usdAmount).toFixed(2)}</p>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
     function renderHistory() {
       const box = document.getElementById('historyList');
       if (!userData.history || userData.history.length === 0) {
@@ -738,7 +792,6 @@
       `).join('');
     }
 
-    // PTC Ads -> User Promoted Links (Once per user, removed immediately after claim)
     function renderAds() {
       const container = document.getElementById('adsContainer');
       const ads = Array.isArray(userData.ptcAds) ? userData.ptcAds : [];
@@ -774,7 +827,6 @@
       }).join('');
     }
 
-    // View Ad -> Admin Ads Only (Individual 24h Limit Per Ad)
     function renderViewAds() {
       const container = document.getElementById('viewAdContainer');
       const ads = Array.isArray(userData.adminAds) ? userData.adminAds : [];
